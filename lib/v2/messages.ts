@@ -1,4 +1,4 @@
-import type { Message, ContentPart, ToolResultPart } from "@opencode/ai/schema/messages"
+import type { Message, ContentPart, ToolResultPart } from "@opencode/ai"
 import type { Plugin } from "@opencode/plugin"
 import type { WithParts } from "../state"
 
@@ -121,14 +121,34 @@ export function project(native: Message[], entries: History, session: Session) {
             let projected: Part | undefined
             if (part.type === "text")
                 projected = { ...base, id: `${message.id}:${index}`, type: "text", text: part.text }
-            if (part.type === "media")
+            if (part.type === "media") {
+                // Support both the current `Asset` media shape and older persisted parts.
+                const legacy = part as unknown as {
+                    mediaType?: string
+                    data?: unknown
+                    media?: {
+                        mediaType?: string
+                        inline?: () => { dataUrl: string } | undefined
+                        source?: { type?: string; url?: string }
+                    }
+                }
+                const media = legacy.media
+                const inline = typeof media?.inline === "function" ? media.inline() : undefined
+                const url =
+                    inline?.dataUrl ??
+                    (media?.source?.type === "url"
+                        ? (media.source.url ?? "")
+                        : typeof legacy.data === "string"
+                          ? legacy.data
+                          : "")
                 projected = {
                     ...base,
                     id: `${message.id}:${index}`,
                     type: "file",
-                    mime: part.mediaType,
-                    url: typeof part.data === "string" ? part.data : "",
+                    mime: media?.mediaType ?? legacy.mediaType ?? "",
+                    url,
                 }
+            }
             if (part.type === "tool-call") {
                 const result = results.get(part)
                 const entry = byID.get(message.id)
@@ -234,7 +254,8 @@ export function project(native: Message[], entries: History, session: Session) {
                 } else content.push(part)
             }
             content.push(...added)
-            if (content.length || message.content.length === 0) output.push({ ...message, content })
+            if (content.length || message.content.length === 0)
+                output.push({ ...message, content } as Message)
         }
         synthetic()
         return output

@@ -192,6 +192,8 @@ DCP provides a TUI panel and one prompt-producing slash command:
 - `/dcp` — Opens the DCP panel with context, stats, and manual-mode controls.
 - `/dcp-compress [focus]` — Asks the model to run one compression pass. Optional focus text directs what content to compress, following the active `compress.mode`.
 
+In OpenCode Desktop, DCP also provides a panel with the same context breakdown, stats, and manual-mode controls. Open it from the side panel launcher, the command palette (`DCP: Toggle panel`), or the `/dcp-panel` slash command.
+
 ### Prompt Overrides
 
 DCP exposes the following editable prompts:

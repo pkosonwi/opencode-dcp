@@ -21,7 +21,8 @@
         "./tui": {
             "types": "./dist/tui.d.ts",
             "import": "./tui.tsx"
-        }
+        },
+        "./gui-experimental": "./gui/plugin.toml"
     },
     "scripts": {
         "clean": "rm -rf dist",
@@ -31,7 +32,8 @@
         "prepublishOnly": "npm run check:package",
         "dev": "opencode plugin dev",
         "sandbox": "node scripts/sandbox.mjs",
-        "typecheck": "tsc --noEmit && npm run typecheck --workspace=tests/logger",
+        "typecheck:gui": "tsc -p gui/tsconfig.json",
+        "typecheck": "tsc --noEmit && npm run typecheck:gui && npm run typecheck --workspace=tests/logger",
         "test": "node --import tsx --test tests/*.test.ts && npm test --workspace=tests/logger",
         "format": "prettier --write .",
         "format:check": "prettier --check .",
@@ -62,15 +64,15 @@
     "dependencies": {
         "@anthropic-ai/tokenizer": "^0.0.4",
         "@opencode-ai/sdk": "^1.4.3",
-        "@opentui/core": "^0.4.5",
-        "@opentui/solid": "^0.4.5",
+        "@opentui/core": "^0.9.19",
+        "@opentui/solid": "^0.9.19",
         "jsonc-parser": "^3.3.1",
         "solid-js": "^1.9.12"
     },
     "devDependencies": {
         "@opencode-ai/plugin": "^1.18.29",
-        "@opencode/plugin": "^2.0.4",
-        "@opencode/theme": "^2.0.4",
+        "@opencode/plugin": "^2.6.4",
+        "@opencode/theme": "^2.6.4",
         "@types/node": "^25.5.0",
         "prettier": "^3.8.1",
         "tsup": "^8.5.1",
@@ -89,6 +91,7 @@
     },
     "files": [
         "dist/",
+        "gui/",
         "lib/",
         "server.js",
         "tui.tsx",

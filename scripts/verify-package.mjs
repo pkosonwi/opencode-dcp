@@ -17,6 +17,9 @@ const requiredRepoFiles = [
     "dist/index.js",
     "dist/index.d.ts",
     "dist/tui.d.ts",
+    "gui/plugin.toml",
+    "gui/init.ts",
+    "gui/tsconfig.json",
     "tui.tsx",
     "server.js",
     "README.md",
@@ -28,6 +31,9 @@ const requiredTarballFiles = [
     "dist/index.js",
     "dist/index.d.ts",
     "dist/tui.d.ts",
+    "gui/plugin.toml",
+    "gui/init.ts",
+    "gui/tsconfig.json",
     "tui.tsx",
     "server.js",
     "README.md",
@@ -81,8 +87,12 @@ function assertPackageJsonShape() {
         fail("expected package.json exports['./tui'].import to be './tui.tsx'")
     }
 
+    if (pkg.exports?.["./gui-experimental"] !== "./gui/plugin.toml") {
+        fail("expected package.json exports['./gui-experimental'] to be './gui/plugin.toml'")
+    }
+
     const files = Array.isArray(pkg.files) ? pkg.files : []
-    for (const entry of ["dist/", "lib/", "tui.tsx", "README.md", "LICENSE"]) {
+    for (const entry of ["dist/", "gui/", "lib/", "tui.tsx", "README.md", "LICENSE"]) {
         if (!files.includes(entry)) {
             fail(`package.json files must include ${entry}`)
         }
