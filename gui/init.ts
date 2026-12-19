@@ -138,6 +138,15 @@ function isSnapshot(value: unknown): value is Snapshot {
     )
 }
 
+function rpcOutput<T>(response: ServerResponse<unknown>): T | undefined {
+    const json = response.json
+    if (!json || typeof json !== "object") return undefined
+    const record = json as Record<string, unknown>
+    return (Object.prototype.hasOwnProperty.call(record, "output") ? record.output : json) as
+        | T
+        | undefined
+}
+
 function card(title: string | null, children: UiChild[]): UiNode {
     return ui.col(CARD_STYLE, [
         title ? ui.text(title, { size: 12, weight: "semibold", color: "text-strong" }) : null,
@@ -245,7 +254,7 @@ export default plugin.defineWindow((ctx) => {
                     state.error = responseError(status)
                     return
                 }
-                if (status.json?.enabled === false) {
+                if (rpcOutput<{ enabled?: boolean }>(status)?.enabled === false) {
                     state.enabled = false
                     state.snapshot = null
                     state.error = null
@@ -263,11 +272,12 @@ export default plugin.defineWindow((ctx) => {
                     state.error = responseError(response)
                     return
                 }
-                if (!isSnapshot(response.json)) {
+                const snapshot = rpcOutput<Snapshot>(response)
+                if (!isSnapshot(snapshot)) {
                     state.error = "DCP returned an invalid snapshot."
                     return
                 }
-                state.snapshot = response.json
+                state.snapshot = snapshot
                 state.error = null
             } catch (error) {
                 if (attempt !== state.attempt) return
