@@ -213,14 +213,67 @@ export default plugin.defineWindow((ctx) => {
     }
 
     let inFlight: string | null = null
+    let pendingRefresh: string | null = null
+    let refreshTimer: TaskHandle | null = null
+
+    const IGNORED_EVENTS = new Set([
+        "session.text.delta",
+        "session.reasoning.delta",
+        "session.tool.input.delta",
+        "session.tool.progress",
+        "session.step.streamed",
+        "session.compaction.delta",
+    ])
+
+    function eventSessionId(event: any): string | undefined {
+        const payload = event?.data
+        const body = payload?.properties ? payload : (payload?.data ?? payload)
+        const props = payload?.properties ?? body?.properties
+        const candidates = [
+            body?.sessionID,
+            body?.sessionId,
+            props?.sessionID,
+            props?.sessionId,
+            props?.info?.sessionID,
+            props?.info?.sessionId,
+            props?.info?.id,
+            props?.part?.sessionID,
+            props?.part?.sessionId,
+            body?.info?.sessionID,
+            body?.info?.sessionId,
+            body?.info?.id,
+            body?.part?.sessionID,
+            body?.part?.sessionId,
+        ]
+        for (const candidate of candidates) {
+            if (typeof candidate === "string" && candidate) return candidate
+        }
+        return undefined
+    }
+
+    function scheduleRefresh(sessionId: string) {
+        if (refreshTimer) refreshTimer.cancel()
+        refreshTimer = task.delay(0.25, () => {
+            refreshTimer = null
+            if (state.requestedSessionId === sessionId) refresh(sessionId, true)
+        })
+    }
 
     function refresh(sessionId: string, quiet = false) {
         if (!sessionId) return
-        if (quiet && inFlight === sessionId) return
+        if (quiet && inFlight === sessionId) {
+            pendingRefresh = sessionId
+            return
+        }
 
         const attempt = ++state.attempt
         state.requestedSessionId = sessionId
         if (state.sessionId !== sessionId) {
+            if (refreshTimer) {
+                refreshTimer.cancel()
+                refreshTimer = null
+            }
+            pendingRefresh = null
             state.sessionId = sessionId
             state.snapshot = null
             state.enabled = null
@@ -288,6 +341,10 @@ export default plugin.defineWindow((ctx) => {
                     state.refreshing = false
                     if (inFlight === sessionId) inFlight = null
                     changed.Fire()
+                    if (pendingRefresh === sessionId && state.requestedSessionId === sessionId) {
+                        pendingRefresh = null
+                        refresh(sessionId, true)
+                    }
                 }
             }
         })
@@ -324,18 +381,18 @@ export default plugin.defineWindow((ctx) => {
         if (sessionId) refresh(sessionId, true)
     })
 
-    Server.OnEvent<any>("session.idle").Connect((event) => {
+    function onServerEvent(event: any) {
         const sessionId = state.requestedSessionId
         if (!sessionId) return
-        const data = event?.data
-        const id =
-            data?.properties?.sessionID ??
-            data?.properties?.sessionId ??
-            data?.sessionID ??
-            data?.sessionId ??
-            data?.info?.id
-        if (typeof id === "string" && id === sessionId) refresh(sessionId, true)
-    })
+        if (event?.type && IGNORED_EVENTS.has(event.type)) return
+        const id = eventSessionId(event)
+        if (id && id !== sessionId) return
+        scheduleRefresh(sessionId)
+    }
+
+    for (const prefix of ["session.", "message."]) {
+        Server.OnEvent<any>(prefix).Connect(onServerEvent)
+    }
 
     function renderEmpty(title: string, detail?: string): UiNode {
         return ui.col(
