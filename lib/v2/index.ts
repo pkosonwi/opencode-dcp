@@ -30,6 +30,7 @@ import { cleanResponsesEvent, cleanResponsesStream } from "../messages/utils"
 import { countTokens } from "../token-utils"
 import { matchesGlob } from "../protected-patterns"
 import { history, project } from "./messages"
+import { buildCompressionBlockViews, buildSnapshotHistory } from "./history"
 import { analyzeContextTokens } from "../commands/context"
 import { buildStatsReport } from "../commands/stats"
 import { rpc } from "./rpc"
@@ -392,7 +393,14 @@ export async function setup(ctx: Plugin.Context) {
                         (!state.isSubAgent || config.experimental.allowSubAgents),
                     context: analyzeContextTokens(state, messages),
                     stats: await buildStatsReport(state, logger),
+                    history: buildSnapshotHistory(state, messages),
                 }
+            }),
+        blocks: ({ sessionID }) =>
+            serial(sessionID, async () => {
+                const { state, messages } = await load(sessionID)
+                syncCompressionBlocks(state, logger, messages)
+                return { blocks: buildCompressionBlockViews(state) }
             }),
         manual: ({ sessionID, enabled }) =>
             serial(sessionID, async () => {

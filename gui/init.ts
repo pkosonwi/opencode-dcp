@@ -28,15 +28,73 @@ type StatsReport = {
     }
 }
 
+type ContextHistoryPoint = {
+    at: number
+    total: number
+}
+
+type CompressionHistoryPoint = {
+    at: number
+    blockId: number
+    topic: string
+    compressedTokens: number
+    summaryTokens: number
+    durationMs: number
+    active: boolean
+}
+
+type SnapshotHistory = {
+    context: ContextHistoryPoint[]
+    compressions: CompressionHistoryPoint[]
+    contextLimit?: number
+}
+
 type Snapshot = {
     manualMode: boolean
     canCompress: boolean
     blockedReason?: string
     context: ContextStats
     stats: StatsReport
+    history?: SnapshotHistory
 }
 
-type TabId = "overview" | "context" | "stats"
+type CompressionBlock = {
+    blockId: number
+    runId: number
+    active: boolean
+    deactivatedByUser: boolean
+    deactivatedByBlockId?: number
+    mode?: string
+    topic: string
+    batchTopic?: string
+    compressedTokens: number
+    summaryTokens: number
+    durationMs: number
+    createdAt: number
+    deactivatedAt?: number
+    startId: string
+    endId: string
+    anchorMessageId: string
+    compressMessageId: string
+    directMessageCount: number
+    directToolCount: number
+    effectiveMessageCount: number
+    effectiveToolCount: number
+    includedBlockIds: number[]
+    consumedBlockIds: number[]
+    parentBlockIds: number[]
+    summary: string
+}
+
+type TabId = "overview" | "context" | "blocks" | "stats"
+type BlocksFilter = "all" | "active" | "archived"
+
+type LiveSample = {
+    at: number
+    total: number
+    saved: number
+    summary: number
+}
 
 type ViewState = {
     sessionId: string
@@ -49,6 +107,13 @@ type ViewState = {
     error: string | null
     snapshot: Snapshot | null
     tab: TabId
+    blocks: CompressionBlock[] | null
+    blocksAttempt: number
+    blocksLoading: boolean
+    blocksError: string | null
+    blocksFilter: BlocksFilter
+    expandedBlocks: Set<number>
+    hoveredCompression: number | null
 }
 
 type UiChild = UiNode | string | number | null | undefined | false
@@ -104,6 +169,33 @@ function formatRatio(inputTokens: number, outputTokens: number): string {
 function pct(value: number, total: number): string {
     if (total <= 0) return "0.0%"
     return `${((value / total) * 100).toFixed(1)}%`
+}
+
+function formatTime(at: number): string {
+    if (!at) return "Unknown time"
+    try {
+        return new Date(at).toLocaleTimeString([], {
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+        })
+    } catch {
+        return "Unknown time"
+    }
+}
+
+function sample<T>(items: T[], limit: number): T[] {
+    if (items.length <= limit) return items
+    const result: T[] = []
+    const step = (items.length - 1) / (limit - 1)
+    let previous = -1
+    for (let index = 0; index < limit; index++) {
+        const source = Math.round(index * step)
+        if (source === previous) continue
+        previous = source
+        result.push(items[source]!)
+    }
+    return result
 }
 
 function errorMessage(error: unknown): string {
@@ -210,11 +302,23 @@ export default plugin.defineWindow((ctx) => {
         error: null,
         snapshot: null,
         tab: "overview",
+        blocks: null,
+        blocksAttempt: 0,
+        blocksLoading: false,
+        blocksError: null,
+        blocksFilter: "all",
+        expandedBlocks: new Set(),
+        hoveredCompression: null,
     }
 
     let inFlight: string | null = null
     let pendingRefresh: string | null = null
     let refreshTimer: TaskHandle | null = null
+    let blocksInFlight = false
+    let pendingBlocks: string | null = null
+    let liveSessionId = ""
+    let liveSamples: LiveSample[] = []
+    const canChart = typeof (ui as unknown as { chart?: unknown }).chart === "function"
 
     const IGNORED_EVENTS = new Set([
         "session.text.delta",
@@ -259,6 +363,84 @@ export default plugin.defineWindow((ctx) => {
         })
     }
 
+    function loadBlocks(sessionId: string, quiet = false) {
+        if (!sessionId) return
+        if (quiet && blocksInFlight) {
+            pendingBlocks = sessionId
+            return
+        }
+        const attempt = ++state.blocksAttempt
+        blocksInFlight = true
+        state.blocksLoading = true
+        state.blocksError = null
+        changed.Fire()
+
+        task.spawn(async () => {
+            try {
+                if (!Server.IsLive()) {
+                    if (attempt !== state.blocksAttempt) return
+                    state.blocksError = "Not connected to a live OpenCode server."
+                    return
+                }
+                const response = await Server.RpcAsync<unknown, { sessionID: string }>(
+                    "dcp",
+                    "blocks",
+                    { sessionID: sessionId },
+                )
+                if (attempt !== state.blocksAttempt || state.sessionId !== sessionId) return
+                if (!response.ok) {
+                    state.blocksError = responseError(response)
+                    return
+                }
+                const output = rpcOutput<{ blocks?: unknown }>(response)
+                if (!output || !Array.isArray(output.blocks)) {
+                    state.blocksError = "DCP returned invalid compressed blocks."
+                    return
+                }
+                state.blocks = output.blocks as CompressionBlock[]
+                state.blocksError = null
+            } catch (error) {
+                if (attempt !== state.blocksAttempt || state.sessionId !== sessionId) return
+                state.blocksError = errorMessage(error)
+            } finally {
+                if (attempt === state.blocksAttempt && state.sessionId === sessionId) {
+                    state.blocksLoading = false
+                    blocksInFlight = false
+                    changed.Fire()
+                    if (pendingBlocks === sessionId) {
+                        pendingBlocks = null
+                        loadBlocks(sessionId, true)
+                    }
+                }
+            }
+        })
+    }
+
+    function recordLiveSample(sessionId: string, snapshot: Snapshot) {
+        if (liveSessionId !== sessionId) {
+            liveSessionId = sessionId
+            liveSamples = []
+        }
+        const samplePoint: LiveSample = {
+            at: Date.now(),
+            total: snapshot.context.total,
+            saved: snapshot.stats.sessionTokens,
+            summary: snapshot.stats.sessionSummaryTokens,
+        }
+        const last = liveSamples[liveSamples.length - 1]
+        if (
+            last &&
+            last.total === samplePoint.total &&
+            last.saved === samplePoint.saved &&
+            last.summary === samplePoint.summary
+        ) {
+            last.at = samplePoint.at
+            return
+        }
+        liveSamples.push(samplePoint)
+        if (liveSamples.length > 120) liveSamples = liveSamples.slice(-120)
+    }
+
     function refresh(sessionId: string, quiet = false) {
         if (!sessionId) return
         if (quiet && inFlight === sessionId) {
@@ -274,11 +456,22 @@ export default plugin.defineWindow((ctx) => {
                 refreshTimer = null
             }
             pendingRefresh = null
+            pendingBlocks = null
             state.sessionId = sessionId
             state.snapshot = null
             state.enabled = null
             state.error = null
             state.tab = "overview"
+            state.blocks = null
+            state.blocksAttempt++
+            state.blocksLoading = false
+            state.blocksError = null
+            state.blocksFilter = "all"
+            state.expandedBlocks = new Set()
+            state.hoveredCompression = null
+            liveSessionId = sessionId
+            liveSamples = []
+            blocksInFlight = false
         }
         state.loading = state.snapshot === null
         if (!quiet) state.refreshing = true
@@ -332,6 +525,8 @@ export default plugin.defineWindow((ctx) => {
                 }
                 state.snapshot = snapshot
                 state.error = null
+                recordLiveSample(sessionId, snapshot)
+                if (state.tab === "blocks") loadBlocks(sessionId, true)
             } catch (error) {
                 if (attempt !== state.attempt) return
                 state.error = errorMessage(error)
@@ -510,18 +705,111 @@ export default plugin.defineWindow((ctx) => {
             items: [
                 { id: "overview", label: "Overview" },
                 { id: "context", label: "Context" },
+                { id: "blocks", label: "Blocks" },
                 { id: "stats", label: "Stats" },
             ],
             onChange: view.Handler((event) => {
                 const value = event.value
-                if (value === "overview" || value === "context" || value === "stats") {
+                if (
+                    value === "overview" ||
+                    value === "context" ||
+                    value === "blocks" ||
+                    value === "stats"
+                ) {
                     if (state.tab !== value) {
                         state.tab = value
                         changed.Fire()
+                        if (value === "blocks" && state.requestedSessionId) {
+                            loadBlocks(state.requestedSessionId)
+                        }
                     }
                 }
             }),
         })
+    }
+
+    function compressionEvents(snapshot: Snapshot): CompressionHistoryPoint[] {
+        const fromHistory = snapshot.history?.compressions
+        if (fromHistory && fromHistory.length > 0) return fromHistory
+        if (state.blocks && state.blocks.length > 0) {
+            return [...state.blocks]
+                .sort((left, right) => left.createdAt - right.createdAt)
+                .map((block) => ({
+                    at: block.createdAt,
+                    blockId: block.blockId,
+                    topic: block.topic,
+                    compressedTokens: block.compressedTokens,
+                    summaryTokens: block.summaryTokens,
+                    durationMs: block.durationMs,
+                    active: block.active,
+                }))
+        }
+        return []
+    }
+
+    function contextTrendValues(snapshot: Snapshot): number[] {
+        const points: ContextHistoryPoint[] = [...(snapshot.history?.context ?? [])]
+        for (const samplePoint of liveSamples) {
+            points.push({ at: samplePoint.at, total: samplePoint.total })
+        }
+        if (points.length === 0) {
+            points.push({ at: Date.now(), total: snapshot.context.total })
+        }
+        const indexed = points.map((point, index) => ({ ...point, index }))
+        indexed.sort((left, right) => left.at - right.at || left.index - right.index)
+        const compact: ContextHistoryPoint[] = []
+        for (const point of indexed) {
+            const last = compact[compact.length - 1]
+            if (last && last.total === point.total) continue
+            compact.push({ at: point.at, total: point.total })
+        }
+        const current = compact[compact.length - 1]
+        if (!current || current.total !== snapshot.context.total) {
+            compact.push({ at: Date.now(), total: snapshot.context.total })
+        }
+        return sample(compact, 120).map((point) => point.total)
+    }
+
+    function savedTrendValues(snapshot: Snapshot): number[] {
+        if (liveSamples.length > 1) {
+            return sample(liveSamples, 120).map((point) => point.saved)
+        }
+        const events = compressionEvents(snapshot)
+        if (events.length > 0) {
+            let total = 0
+            return events.map((event) => {
+                total += event.compressedTokens
+                return total
+            })
+        }
+        return [snapshot.stats.sessionTokens]
+    }
+
+    function renderSparkline(
+        label: string,
+        value: string,
+        values: number[],
+        color: Color,
+        detail: string,
+    ): UiNode {
+        return ui.col({ w: "full", gap: 4 }, [
+            ui.row({ w: "full", justify: "between", align: "center", gap: 8 }, [
+                ui.text(label, { size: 11, color: "text-weak" }),
+                ui.text(value, {
+                    size: 12,
+                    weight: "semibold",
+                    color: "text-strong",
+                    tabular: true,
+                }),
+            ]),
+            ui.chart({
+                kind: "sparkline",
+                series: [{ name: label, values, color }],
+                height: 28,
+                w: "full",
+            }),
+            ui.text(detail, { size: 10, color: "text-weaker", tabular: true }),
+        ])
     }
 
     function renderOverview(view: View, sessionId: string, snapshot: Snapshot): UiNode {
@@ -589,6 +877,27 @@ export default plugin.defineWindow((ctx) => {
                     ),
                 ]),
             ]),
+            canChart
+                ? card("Trends", [
+                      renderSparkline(
+                          "Context tokens",
+                          formatTokens(snapshot.context.total),
+                          contextTrendValues(snapshot),
+                          "accent",
+                          snapshot.history?.contextLimit
+                              ? `${pct(snapshot.context.total, snapshot.history.contextLimit)} of ${formatTokens(snapshot.history.contextLimit)} limit`
+                              : "Live context size",
+                      ),
+                      ui.divider({ color: "border-weak" }),
+                      renderSparkline(
+                          "Tokens saved",
+                          `~${formatTokens(stats.sessionTokens)}`,
+                          savedTrendValues(snapshot),
+                          "status-success",
+                          "Cumulative pruning savings",
+                      ),
+                  ])
+                : null,
             card("Manual compression", [
                 ui.row({ gap: 6, align: "center", wrap: true }, [
                     ui.badge({ text: "/dcp-compress", variant: "neutral", mono: true }),
@@ -646,9 +955,275 @@ export default plugin.defineWindow((ctx) => {
         ])
     }
 
-    function renderStats(snapshot: Snapshot): UiNode {
+    function renderBlockCard(view: View, block: CompressionBlock): UiNode {
+        const open = state.expandedBlocks.has(block.blockId)
+        const deactivated = block.deactivatedAt ? ` · ${formatTime(block.deactivatedAt)}` : ""
+        return card(null, [
+            ui.row({ w: "full", justify: "between", align: "start", gap: 8 }, [
+                ui.col({ gap: 4, grow: 1, minW: 0 }, [
+                    ui.row({ gap: 6, align: "center", wrap: true }, [
+                        ui.text(`Block #${block.blockId}`, {
+                            size: 12,
+                            weight: "semibold",
+                            color: "text-strong",
+                        }),
+                        ui.badge({
+                            text: block.active ? "Active" : "Archived",
+                            variant: block.active ? "success" : "neutral",
+                        }),
+                        ui.badge({
+                            text: block.mode ?? "message",
+                            variant: "subtle",
+                            mono: true,
+                        }),
+                    ]),
+                    ui.text(block.topic || block.batchTopic || "Untitled block", {
+                        size: 12,
+                        color: "text-base",
+                        wrap: true,
+                    }),
+                ]),
+                ui.text(`~${formatTokens(block.compressedTokens)}`, {
+                    size: 12,
+                    weight: "semibold",
+                    color: "status-success",
+                    tabular: true,
+                }),
+            ]),
+            ui.row({ w: "full", gap: 6, align: "center", wrap: true }, [
+                ui.badge({
+                    text: `summary ~${formatTokens(block.summaryTokens)}`,
+                    variant: "subtle",
+                    mono: true,
+                }),
+                ui.badge({
+                    text: `${formatDuration(block.durationMs)}`,
+                    variant: "neutral",
+                    mono: true,
+                }),
+                ui.badge({
+                    text: `run #${block.runId}`,
+                    variant: "neutral",
+                    mono: true,
+                }),
+            ]),
+            ui.text(`Created ${formatTime(block.createdAt)}${deactivated}`, {
+                size: 10,
+                color: "text-weak",
+            }),
+            ui.collapsible(
+                {
+                    title: "Summary & references",
+                    open,
+                    ghost: true,
+                    size: "small",
+                    onToggle: view.Handler((event) => {
+                        if (event.open) state.expandedBlocks.add(block.blockId)
+                        else state.expandedBlocks.delete(block.blockId)
+                        changed.Fire()
+                    }),
+                },
+                [
+                    ui.text(block.summary || "No summary stored.", {
+                        size: 12,
+                        color: "text-base",
+                        wrap: true,
+                        selectable: true,
+                    }),
+                    ui.divider({ color: "border-weak" }),
+                    statRow(
+                        "Direct messages / tools",
+                        `${block.directMessageCount} / ${block.directToolCount}`,
+                    ),
+                    statRow(
+                        "Effective messages / tools",
+                        `${block.effectiveMessageCount} / ${block.effectiveToolCount}`,
+                    ),
+                    statRow(
+                        "Related blocks (included / consumed / parent)",
+                        `${block.includedBlockIds.length} / ${block.consumedBlockIds.length} / ${block.parentBlockIds.length}`,
+                    ),
+                    statRow("Anchor message", block.anchorMessageId || "—"),
+                    statRow("Compress message", block.compressMessageId || "—"),
+                ],
+            ),
+        ])
+    }
+
+    function renderBlocks(view: View): UiNode {
+        const blocks = state.blocks ?? []
+        const active = blocks.filter((block) => block.active)
+        const archived = blocks.filter((block) => !block.active)
+        const filtered =
+            state.blocksFilter === "active"
+                ? active
+                : state.blocksFilter === "archived"
+                  ? archived
+                  : blocks
+        const totalCompressed = blocks.reduce((total, block) => total + block.compressedTokens, 0)
+        const totalSummary = blocks.reduce((total, block) => total + block.summaryTokens, 0)
+
+        const children: UiChild[] = [
+            card("Stored compressed blocks", [
+                ui.row({ w: "full", gap: 8, align: "stretch" }, [
+                    metricTile("Active", active.length, `${active.length}`),
+                    metricTile("Archived", archived.length, `${archived.length}`),
+                ]),
+                statRow("Total compressed", `~${formatTokens(totalCompressed)}`),
+                statRow("Total summary size", `~${formatTokens(totalSummary)}`),
+                statRow("Overall ratio", formatRatio(totalCompressed, totalSummary)),
+                ui.tabs({
+                    value: state.blocksFilter,
+                    variant: "pill",
+                    size: "small",
+                    items: [
+                        { id: "all", label: `All (${blocks.length})` },
+                        { id: "active", label: `Active (${active.length})` },
+                        { id: "archived", label: `Archived (${archived.length})` },
+                    ],
+                    onChange: view.Handler((event) => {
+                        const value = event.value
+                        if (value === "all" || value === "active" || value === "archived") {
+                            if (state.blocksFilter !== value) {
+                                state.blocksFilter = value
+                                changed.Fire()
+                            }
+                        }
+                    }),
+                }),
+            ]),
+        ]
+
+        if (state.blocksLoading && state.blocks === null) {
+            children.push(renderLoading())
+        } else if (state.blocksError) {
+            children.push(
+                renderNotice(
+                    "Could not load compressed blocks",
+                    state.blocksError,
+                    view.Handler(() => loadBlocks(state.requestedSessionId)),
+                ),
+            )
+        } else if (filtered.length === 0) {
+            children.push(
+                card(null, [
+                    ui.text(
+                        blocks.length === 0
+                            ? "No compressed blocks stored for this session yet."
+                            : "No blocks match this filter.",
+                        { size: 12, color: "text-weak", wrap: true },
+                    ),
+                ]),
+            )
+        } else {
+            for (const block of filtered) {
+                children.push(renderBlockCard(view, block))
+            }
+        }
+
+        return ui.col({ w: "full", gap: 12 }, children)
+    }
+
+    function renderCompressionCharts(view: View, snapshot: Snapshot): UiNode[] {
+        const events = compressionEvents(snapshot)
+        if (!canChart) return []
+        if (events.length === 0) {
+            return [
+                card("Compression savings", [
+                    ui.text(
+                        "No compression events recorded yet. Savings charts appear after the first compression.",
+                        { size: 12, color: "text-weak", wrap: true },
+                    ),
+                ]),
+            ]
+        }
+
+        const labels = events.map((event) => `#${event.blockId}`)
+        const compressed = events.map((event) => event.compressedTokens)
+        let cumulativeCompressed = 0
+        let cumulativeSummary = 0
+        const cumulativeCompressedValues = events.map((event) => {
+            cumulativeCompressed += event.compressedTokens
+            return cumulativeCompressed
+        })
+        const cumulativeSummaryValues = events.map((event) => {
+            cumulativeSummary += event.summaryTokens
+            return cumulativeSummary
+        })
+        const hoveredIndex =
+            state.hoveredCompression !== null && events[state.hoveredCompression]
+                ? state.hoveredCompression
+                : undefined
+        const hovered = hoveredIndex !== undefined ? events[hoveredIndex]! : null
+
+        return [
+            card("Compression savings", [
+                ui.text("Tokens compressed per block", {
+                    size: 11,
+                    color: "text-weak",
+                }),
+                ui.chart({
+                    kind: "bar",
+                    labels,
+                    series: [
+                        {
+                            name: "Compressed tokens",
+                            values: compressed,
+                            color: "status-success",
+                        },
+                    ],
+                    height: 140,
+                    w: "full",
+                    hoveredIndex,
+                    onHover: view.Handler((event) => {
+                        const index = typeof event.index === "number" ? event.index : null
+                        if (state.hoveredCompression !== index) {
+                            state.hoveredCompression = index
+                            changed.Fire()
+                        }
+                    }),
+                }),
+                hovered
+                    ? ui.text(
+                          `Block #${hovered.blockId} · ${hovered.topic || "Untitled"} · ~${formatTokens(hovered.compressedTokens)} compressed → ~${formatTokens(hovered.summaryTokens)} summary · ${formatDuration(hovered.durationMs)} · ${formatTime(hovered.at)}`,
+                          { size: 11, color: "text-base", wrap: true, tabular: true },
+                      )
+                    : ui.text("Hover a bar to inspect a compression block.", {
+                          size: 10,
+                          color: "text-weaker",
+                      }),
+            ]),
+            card("Cumulative savings", [
+                ui.chart({
+                    kind: "line",
+                    labels,
+                    series: [
+                        {
+                            name: "Compressed tokens",
+                            values: cumulativeCompressedValues,
+                            color: "status-success",
+                        },
+                        {
+                            name: "Summary tokens",
+                            values: cumulativeSummaryValues,
+                            color: "status-warning",
+                        },
+                    ],
+                    height: 140,
+                    w: "full",
+                }),
+                ui.row({ gap: 10, align: "center", wrap: true }, [
+                    ui.text("Compressed", { size: 10, color: "status-success" }),
+                    ui.text("Summary", { size: 10, color: "status-warning" }),
+                ]),
+            ]),
+        ]
+    }
+
+    function renderStats(view: View, snapshot: Snapshot): UiNode {
         const stats = snapshot.stats
         return ui.col({ w: "full", gap: 12 }, [
+            ...renderCompressionCharts(view, snapshot),
             card("This session", [
                 statRow("Tokens saved", `~${formatTokens(stats.sessionTokens)}`),
                 statRow("Summary size", `~${formatTokens(stats.sessionSummaryTokens)}`),
@@ -723,7 +1298,9 @@ export default plugin.defineWindow((ctx) => {
                     ? renderOverview(view, sessionId, snapshot)
                     : state.tab === "context"
                       ? renderContext(snapshot)
-                      : renderStats(snapshot),
+                      : state.tab === "blocks"
+                        ? renderBlocks(view)
+                        : renderStats(view, snapshot),
             ])
         }
 

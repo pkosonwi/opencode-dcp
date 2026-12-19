@@ -27,6 +27,48 @@ const context = z.object({
     prunedMessageCount: z.number(),
     total: z.number(),
 })
+const history = z.object({
+    context: z.array(z.object({ at: z.number(), total: z.number() })),
+    compressions: z.array(
+        z.object({
+            at: z.number(),
+            blockId: z.number(),
+            topic: z.string(),
+            compressedTokens: z.number(),
+            summaryTokens: z.number(),
+            durationMs: z.number(),
+            active: z.boolean(),
+        }),
+    ),
+    contextLimit: z.number().optional(),
+})
+const block = z.object({
+    blockId: z.number(),
+    runId: z.number(),
+    active: z.boolean(),
+    deactivatedByUser: z.boolean(),
+    deactivatedByBlockId: z.number().optional(),
+    mode: z.string().optional(),
+    topic: z.string(),
+    batchTopic: z.string().optional(),
+    compressedTokens: z.number(),
+    summaryTokens: z.number(),
+    durationMs: z.number(),
+    createdAt: z.number(),
+    deactivatedAt: z.number().optional(),
+    startId: z.string(),
+    endId: z.string(),
+    anchorMessageId: z.string(),
+    compressMessageId: z.string(),
+    directMessageCount: z.number(),
+    directToolCount: z.number(),
+    effectiveMessageCount: z.number(),
+    effectiveToolCount: z.number(),
+    includedBlockIds: z.array(z.number()),
+    consumedBlockIds: z.array(z.number()),
+    parentBlockIds: z.array(z.number()),
+    summary: z.string(),
+})
 
 export const rpc = {
     id: "dcp",
@@ -40,7 +82,12 @@ export const rpc = {
                 blockedReason: z.string().optional(),
                 context,
                 stats,
+                history: history.optional(),
             }),
+        },
+        blocks: {
+            input: session,
+            output: z.object({ blocks: z.array(block) }),
         },
         manual: { input: session.extend({ enabled: z.boolean() }), output: z.object({}) },
     },
